@@ -32,7 +32,6 @@ private fun referenced(): MutableValue {
 
 @State(Scope.Benchmark)
 class LambdaBenchmark {
-    private lateinit var globalAddendum: MutableValue
 
     @Benchmark
     fun noncapturingLambda(blackhole: Blackhole) {
