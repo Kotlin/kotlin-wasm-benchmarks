@@ -1,15 +1,15 @@
-@file:OptIn(KotlinxBenchmarkPluginInternalApi::class, ExperimentalWasmDsl::class, KotlinxBenchmarkPluginExperimentalApi::class)
+@file:OptIn(
+    ExperimentalWasmDsl::class,
+    KotlinxBenchmarkPluginExperimentalApi::class
+)
 
 import de.undercouch.gradle.tasks.download.Download
 import kotlinx.benchmark.gradle.*
-import kotlinx.benchmark.gradle.internal.KotlinxBenchmarkPluginInternalApi
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.jetbrains.kotlin.gradle.dsl.KotlinJsCompile
+import org.jetbrains.kotlin.gradle.dsl.toolchain.wasiadapter.WasiAdapterFlavor
 import org.jetbrains.kotlin.gradle.targets.js.dsl.KotlinJsBinaryMode
-import org.jetbrains.kotlin.gradle.targets.js.ir.ExecutableWasm
-import org.jetbrains.kotlin.gradle.targets.js.ir.JsIrBinary
-import org.jetbrains.kotlin.gradle.targets.js.ir.KotlinJsIrCompilation
-import org.jetbrains.kotlin.gradle.targets.js.ir.KotlinJsIrTarget
+import org.jetbrains.kotlin.gradle.targets.js.ir.*
 import org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsEnvSpec
 import org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsExec
 import org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsPlugin
@@ -17,11 +17,15 @@ import org.jetbrains.kotlin.gradle.targets.js.npm.tasks.KotlinNpmInstallTask
 import org.jetbrains.kotlin.gradle.targets.js.yarn.YarnLockMismatchReport
 import org.jetbrains.kotlin.gradle.targets.js.yarn.YarnRootExtension
 import org.jetbrains.kotlin.gradle.targets.wasm.binaryen.BinaryenEnvSpec
+import org.jetbrains.kotlin.gradle.targets.wasm.component.WasmComponentizeTask
 import org.jetbrains.kotlin.gradle.targets.wasm.binaryen.BinaryenPlugin
 import org.jetbrains.kotlin.gradle.targets.wasm.d8.D8EnvSpec
 import org.jetbrains.kotlin.gradle.targets.wasm.d8.D8Plugin
 import org.jetbrains.kotlin.gradle.targets.wasm.nodejs.WasmNodeJsEnvSpec
 import org.jetbrains.kotlin.gradle.targets.wasm.nodejs.WasmNodeJsPlugin
+import org.jetbrains.kotlin.gradle.targets.wasm.wasmtime.WasmtimeEnvSpec
+import org.jetbrains.kotlin.gradle.targets.wasm.wasmtime.WasmtimeExec
+import org.jetbrains.kotlin.gradle.targets.wasm.wasmtime.WasmtimePlugin
 
 buildscript {
     repositories {
@@ -35,7 +39,7 @@ buildscript {
     dependencies {
 //        classpath("org.jetbrains.kotlinx:kotlinx-benchmark-plugin:0.4.17")
 //        classpath("org.jetbrains.kotlinx:kotlinx-benchmark-plugin:0.5.0-SNAPSHOT")
-        classpath(files("./kotlinx-benchmarks/kotlinx-benchmark-plugin-0.6.0.jar"))
+        classpath(files("./kotlinx-benchmarks/kotlinx-benchmark-plugin-0.7.0.jar"))
         classpath("com.squareup:kotlinpoet:1.3.0")
         classpath("org.jetbrains.kotlin:kotlin-compiler-embeddable:$kotlin_version")
     }
@@ -59,6 +63,9 @@ plugins.withType<WasmNodeJsPlugin> {
 }
 plugins.withType<BinaryenPlugin> {
     the<BinaryenEnvSpec>().version.set(libs.versions.binaryen)
+}
+plugins.withType<WasmtimePlugin> {
+    the<WasmtimeEnvSpec>().version.set(libs.versions.wasmtime)
 }
 
 apply<D8Plugin>()
@@ -89,6 +96,8 @@ kotlin {
     }
 
     wasmWasi {
+        wasmtime()
+        @Suppress("DEPRECATION")
         nodejs()
     }
 
@@ -96,71 +105,149 @@ kotlin {
         val commonMain by getting {
             dependencies {
                 implementation(kotlin("stdlib-common"))
-                implementation(files("./kotlinx-benchmarks/kotlinx-benchmark-runtime-0.6.0.jar"))
+                implementation(files("./kotlinx-benchmarks/kotlinx-benchmark-runtime-0.7.0.jar"))
                 implementation(libs.kotlinx.coroutines.core)
             }
         }
 
         val wasmJsMain by getting {
             dependencies {
-                implementation(files("./kotlinx-benchmarks/kotlinx-benchmark-runtime-wasm-js-0.6.0.klib"))
+                implementation(files("./kotlinx-benchmarks/kotlinx-benchmark-runtime-wasm-js-0.7.0.klib"))
             }
         }
 
         val wasmWasiMain by getting {
             dependencies {
-                implementation(files("./kotlinx-benchmarks/kotlinx-benchmark-runtime-wasm-wasi-0.6.0.klib"))
+                implementation(files("./kotlinx-benchmarks/kotlinx-benchmark-runtime-wasm-wasi-0.7.0.klib"))
             }
         }
 
         val jsMain by getting {
             dependencies {
-                implementation(files("./kotlinx-benchmarks/kotlinx-benchmark-runtime-js-0.6.0.klib"))
+                implementation(files("./kotlinx-benchmarks/kotlinx-benchmark-runtime-js-0.7.0.klib"))
             }
         }
     }
 }
 
-fun getBenchmarkOutputBinary(targetName: String, mode: KotlinJsBinaryMode): JsIrBinary {
-    val compilations = kotlin.targets.getByName(targetName).compilations
-    val benchmarkCompilation = compilations.single {
-        it.compilationName.endsWith(BenchmarksPlugin.BENCHMARK_COMPILATION_SUFFIX)
-    } as KotlinJsIrCompilation
-    return benchmarkCompilation.binaries.single { it.mode == mode }
+val customEngines: DomainObjectCollection<CustomEngine> = objects.domainObjectContainer(CustomEngine::class.java)
+
+fun addCustomEngine(
+    targetName: String,
+    getFile: (JsIrBinary) -> Provider<RegularFile>,
+    engineName: String,
+    enginePath: Provider<RegularFile>,
+    engineArguments: (RegularFile) -> List<String>,
+) {
+    val isJs = targetName == "js"
+    kotlin.targets.getByName(targetName)
+        .compilations
+        .matching { it.compilationName.endsWith("Benchmark") }
+        .all {
+            this as KotlinJsIrCompilation
+
+            binaries
+                .all {
+                    val isProd = this.mode == KotlinJsBinaryMode.PRODUCTION
+
+                    customEngines.add(
+                        CustomEngine(
+                            name = targetModeAndEngine(
+                                engineName,
+                                isJs = isJs,
+                                isProd = isProd
+                            ),
+                            enginePath = enginePath,
+                            engineArguments = getFile(this).map {
+                                engineArguments(it)
+                            },
+                        )
+                    )
+                }
+        }
 }
 
-class EngineInput(val isJs: Boolean, val isProd: Boolean, val file: Provider<File>)
-fun EngineInput.targetModeAndEngine(engine: String): String {
+fun addJsCustomEngine(
+    engineName: String,
+    enginePath: Provider<RegularFile>,
+    engineArguments: (RegularFile) -> List<String>,
+) {
+    addCustomEngine(
+        "js",
+        JsIrBinary::mainFile,
+        engineName,
+        enginePath,
+        engineArguments,
+    )
+}
+
+fun addWasmJsCustomEngine(
+    engineName: String,
+    enginePath: Provider<RegularFile>,
+    engineArguments: (RegularFile) -> List<String>,
+) {
+    addCustomEngine(
+        "wasmJs",
+        { binary ->
+            if (binary.mode == KotlinJsBinaryMode.PRODUCTION) {
+                (binary as ExecutableWasm).mainOptimizedFile
+            } else {
+                binary.mainFile
+            }
+        },
+        engineName,
+        enginePath,
+        engineArguments,
+    )
+}
+
+fun addJsRuntimeCustomEngine(
+    engineName: String,
+    enginePath: Provider<RegularFile>,
+    jsEngineArguments: (RegularFile) -> List<String>,
+    wasmJsEngineArguments: (RegularFile) -> List<String>,
+) {
+    addJsCustomEngine(
+        engineName,
+        enginePath,
+        jsEngineArguments,
+    )
+
+    addWasmJsCustomEngine(
+        engineName,
+        enginePath,
+        wasmJsEngineArguments,
+    )
+}
+
+fun addWasmWasiCustomEngine(
+    engineName: String,
+    enginePath: Provider<RegularFile>,
+    engineArguments: (RegularFile) -> List<String>,
+) {
+    addCustomEngine(
+        "wasmWasi",
+        {
+            (it as ExecutableWasm).mainWasmFile
+        },
+        engineName,
+        enginePath,
+        engineArguments,
+    )
+}
+
+fun targetModeAndEngine(
+    engine: String,
+    isJs: Boolean,
+    isProd: Boolean
+): String {
     val target = if (isJs) "Js" else "Wasm"
     val mode = if (isProd) "Prod" else "Dev"
     return "${target}_${mode}_$engine"
 }
 
-val wasmWasiProductionOutputFile = provider {
-    val binary = getBenchmarkOutputBinary("wasmWasi", KotlinJsBinaryMode.PRODUCTION)
-    val mainFile = (binary as ExecutableWasm).mainOptimizedFile.get().asFile
-    mainFile.resolveSibling("${mainFile.nameWithoutExtension}.wasm")
-}
-val wasmWasiDevelopmentOutputFile = provider {
-    val binary = getBenchmarkOutputBinary("wasmWasi", KotlinJsBinaryMode.DEVELOPMENT)
-    val mainFile = binary.mainFile.get().asFile
-    mainFile.resolveSibling("${mainFile.nameWithoutExtension}.wasm")
-}
-val wasiEngineInputs = listOf(
-    EngineInput(isJs = false, isProd = true, file = wasmWasiProductionOutputFile),
-    EngineInput(isJs = false, isProd = false, file = wasmWasiDevelopmentOutputFile)
-)
-
-val jsEngineInputs = listOf(
-    EngineInput(isJs = false, isProd = true, file = provider { (getBenchmarkOutputBinary("wasmJs", KotlinJsBinaryMode.PRODUCTION) as ExecutableWasm).mainOptimizedFile.get().asFile }),
-    EngineInput(isJs = false, isProd = false, file = provider { getBenchmarkOutputBinary("wasmJs", KotlinJsBinaryMode.DEVELOPMENT).mainFile.get().asFile }),
-    EngineInput(isJs = true, isProd = true, file = provider { getBenchmarkOutputBinary("js", KotlinJsBinaryMode.PRODUCTION).mainFile.get().asFile }),
-    EngineInput(isJs = true, isProd = false, file = provider { getBenchmarkOutputBinary("js", KotlinJsBinaryMode.DEVELOPMENT).mainFile.get().asFile }),
-)
 val jsStubsFile = layout.projectDirectory.file("jsStubs.js").asFile.absolutePath
 
-
-val customEngines = mutableListOf<CustomEngine>()
 val toolsDirectory = layout.buildDirectory.dir("tools")
 
 ///////////////////////////////// JS SHELL /////////////////////////////////////////////////////////
@@ -170,6 +257,7 @@ val jsShellSuffix = when (currentOsType) {
     OsType(OsName.LINUX, OsArch.X86_64) -> "linux-x86_64"
     OsType(OsName.MAC, OsArch.X86_64),
     OsType(OsName.MAC, OsArch.ARM64) -> "mac"
+
     OsType(OsName.WINDOWS, OsArch.X86_32) -> "win32"
     OsType(OsName.WINDOWS, OsArch.X86_64) -> "win64"
     else -> error("unsupported os type $currentOsType")
@@ -179,7 +267,8 @@ fun getDirectoryForStrings(vararg names: String): String = names.joinToString("_
 
 val jsShellDownloadDirectory = "https://archive.mozilla.org/pub/firefox/releases/$jsShellVersion/jsshell"
 val jsShellFileName = "jsshell-$jsShellSuffix.zip"
-val jsShellDirectory = toolsDirectory.map { it.dir(getDirectoryForStrings("JsShell", jsShellSuffix, jsShellVersion)).asFile }
+val jsShellDirectory =
+    toolsDirectory.map { it.dir(getDirectoryForStrings("JsShell", jsShellSuffix, jsShellVersion)).asFile }
 val jsShellUnpackedDirectory = jsShellDirectory.map { it.resolve(jsShellFileName) }
 val jsShellDownload = tasks.register("jsShellDownload", Download::class) {
     src("$jsShellDownloadDirectory/$jsShellFileName")
@@ -189,60 +278,16 @@ val jsShellDownload = tasks.register("jsShellDownload", Download::class) {
 
 val unzipJsShell = tasks.register("unzipJsShell", Copy::class) {
     dependsOn(jsShellDownload)
-    from(zipTree(jsShellDownload.map { it.dest } ))
+    from(zipTree(jsShellDownload.map { it.dest }))
     into(jsShellDownload.map { it.dest.resolveSibling("unpacked") })
 }
-jsEngineInputs.mapTo(customEngines) { input ->
-    val engineArguments = when (input.isJs) {
-        true -> input.file.map { listOf("-f", jsStubsFile, it.absolutePath, "<ARGUMENTS>") }
-        else -> input.file.map { listOf("--module", it.absolutePath, "--", "<ARGUMENTS>") }
-    }
-    CustomEngine(
-        name = input.targetModeAndEngine("JsShell"),
-        enginePath = layout.file(unzipJsShell.map { it.destinationDir.resolve("js") }),
-        engineArguments = engineArguments,
-    )
-}
 
-///////////////////////////////// WASM EDGE /////////////////////////////////////////////////////////
-val wasmEdgeVersion = libs.versions.wasmedge.get()
-val wasmEdgeSuffix = when (currentOsType) {
-    OsType(OsName.LINUX, OsArch.X86_64) -> "manylinux_2_28_x86_64.tar.gz"
-    OsType(OsName.MAC, OsArch.X86_64) -> "darwin_x86_64.tar.gz"
-    OsType(OsName.MAC, OsArch.ARM64) -> "darwin_arm64.tar.gz"
-    OsType(OsName.WINDOWS, OsArch.X86_32),
-    OsType(OsName.WINDOWS, OsArch.X86_64) -> "windows.zip"
-    else -> error("unsupported os type $currentOsType")
-}
-
-val wasmEdgeDownloadDirectory = "https://github.com/WasmEdge/WasmEdge/releases/download/$wasmEdgeVersion"
-val wasmEdgeFileName = "WasmEdge-$wasmEdgeVersion-$wasmEdgeSuffix"
-val wasmEdgeDirectory = toolsDirectory.map { it.dir(getDirectoryForStrings("WasmEdge", wasmEdgeVersion, wasmEdgeSuffix)).asFile }
-val wasmEdgeUnpackedDirectory = wasmEdgeDirectory.map { it.resolve(wasmEdgeFileName) }
-val wasmEdgeDownload = tasks.register("wasmEdgeDownload", Download::class) {
-    src("$wasmEdgeDownloadDirectory/$wasmEdgeFileName")
-    dest(wasmEdgeUnpackedDirectory)
-    overwrite(false)
-}
-
-val unzipWasmEdge = tasks.register("unzipWasmEdge", UnzipWasmEdge::class) {
-    from.setFrom(wasmEdgeDownload.map { it.dest })
-
-    val currentOsTypeForConfigurationCache = currentOsType.name
-
-    into.fileProvider(wasmEdgeDownload.map { it.dest.resolveSibling("unpacked") })
-
-    getIsWindows.set(currentOsTypeForConfigurationCache !in setOf(OsName.MAC, OsName.LINUX))
-    getIsMac.set(currentOsTypeForConfigurationCache == OsName.MAC)
-}
-
-wasiEngineInputs.mapTo(customEngines) { input ->
-    CustomEngine(
-        name = input.targetModeAndEngine("WasmEdge"),
-        enginePath = unzipWasmEdge.flatMap { it.into.dir("bin").map { dir -> dir.file("wasmedge") } },
-        engineArguments = input.file.map { listOf("--dir", "/:/", it.absolutePath, "entryPointStub", "<ARGUMENTS>") }
-    )
-}
+addJsRuntimeCustomEngine(
+    "JsShell",
+    layout.file(unzipJsShell.map { it.destinationDir.resolve("js") }),
+    { listOf("-f", jsStubsFile, it.asFile.absolutePath, "<ARGUMENTS>") },
+    { listOf("--module", it.asFile.absolutePath, "--", "<ARGUMENTS>") },
+)
 
 ///////////////////////////////// JSC /////////////////////////////////////////////////////////
 val jscOsDependentClassifier = when (currentOsType.name) {
@@ -261,7 +306,15 @@ val jscOsDependentRevision = when (currentOsType.name) {
 
 val jscDownloadDirectory = "https://packages.jetbrains.team/files/p/kt/kotlin-file-dependencies/javascriptcore"
 val jscFileName = "${jscOsDependentClassifier}_$jscOsDependentRevision.zip"
-val jscDirectory = toolsDirectory.map { it.dir(getDirectoryForStrings("jsc", jscOsDependentClassifier, jscOsDependentRevision)).asFile }
+val jscDirectory = toolsDirectory.map {
+    it.dir(
+        getDirectoryForStrings(
+            "jsc",
+            jscOsDependentClassifier,
+            jscOsDependentRevision
+        )
+    ).asFile
+}
 val jscUnpackedDirectory = jscDirectory.map { it.resolve(jscFileName) }
 val jscDownload = tasks.register("jscDownload", Download::class) {
     src("$jscDownloadDirectory/$jscFileName")
@@ -288,17 +341,12 @@ val createJscRunner = tasks.register("createJscRunner", CreateJscRunner::class) 
     inputDirectory.set(unzipJsc.flatMap { it.into })
 }
 
-jsEngineInputs.mapTo(customEngines) { input ->
-    val engineArguments = when (input.isJs) {
-        true -> input.file.map { listOf(jsStubsFile, it.absolutePath, "--", "<ARGUMENTS>") }
-        else -> input.file.map { listOf(it.absolutePath,  "--", "<ARGUMENTS>") }
-    }
-    CustomEngine(
-        name = input.targetModeAndEngine("Jsc"),
-        enginePath = createJscRunner.flatMap { it.outputFile },
-        engineArguments = engineArguments,
-    )
-}
+addJsRuntimeCustomEngine(
+    "Jsc",
+    createJscRunner.flatMap { it.outputFile },
+    { listOf(jsStubsFile, it.asFile.absolutePath, "--", "<ARGUMENTS>") },
+    { listOf(jsStubsFile, it.asFile.absolutePath, "--", "<ARGUMENTS>") },
+)
 
 ///////////////////////////////// WASM TIME /////////////////////////////////////////////////////////
 val wasmtimeVersion = libs.versions.wasmtime.get()
@@ -308,6 +356,7 @@ val wasmtimePlatformSuffix = when (currentOsType) {
     OsType(OsName.MAC, OsArch.ARM64) -> "aarch64-macos"
     OsType(OsName.WINDOWS, OsArch.X86_32),
     OsType(OsName.WINDOWS, OsArch.X86_64) -> "x86_64-windows"
+
     else -> error("unsupported os type $currentOsType")
 }
 val wasmtimeSuffix = when (currentOsType.name) {
@@ -319,7 +368,8 @@ val wasmtimeSuffix = when (currentOsType.name) {
 
 val wasmTimeDownloadDirectory = "https://github.com/bytecodealliance/wasmtime/releases/download/v$wasmtimeVersion"
 val wasmTimeFileName = "wasmtime-v$wasmtimeVersion-$wasmtimePlatformSuffix.$wasmtimeSuffix"
-val wasmTimeDirectory = toolsDirectory.map { it.dir(getDirectoryForStrings("WasmTime", wasmtimeVersion, wasmtimePlatformSuffix)).asFile }
+val wasmTimeDirectory =
+    toolsDirectory.map { it.dir(getDirectoryForStrings("WasmTime", wasmtimeVersion, wasmtimePlatformSuffix)).asFile }
 val wasmTimeUnpackedDirectory = wasmTimeDirectory.map { it.resolve(wasmTimeFileName) }
 val wasmTimeDownload = tasks.register("wasmTimeDownload", Download::class) {
     src("$wasmTimeDownloadDirectory/$wasmTimeFileName")
@@ -337,31 +387,29 @@ val unzipWasmtime = tasks.register("unzipWasmtime", UnzipWasmtime::class) {
     into.set(project.layout.dir(wasmTimeDownload.map { it.dest.resolveSibling("unpacked") }))
 }
 
-wasiEngineInputs.mapTo(customEngines) { input ->
-    CustomEngine(
-        name = input.targetModeAndEngine("Wasmtime"),
-        enginePath = unzipWasmtime.flatMap {
-            it.into.dir("wasmtime-v$wasmtimeVersion-$wasmtimePlatformSuffix").map { dir -> dir.file("wasmtime") }
-        },
-        // Default collector is copying, but https://github.com/bytecodealliance/wasmtime/issues/13756
-        engineArguments = input.file.map {
-            listOf("-W", "gc,exceptions,function-references", "-C", "collector=drc", "--dir=/", it.absolutePath, "STUB", "<ARGUMENTS>")
-        }
-    )
-}
+addWasmWasiCustomEngine(
+    "Wasmtime",
+    unzipWasmtime.flatMap {
+        it.into.dir("wasmtime-v$wasmtimeVersion-$wasmtimePlatformSuffix").map { dir -> dir.file("wasmtime") }
+    },
+    {
+        listOf(
+            "--dir=/",
+            it.asFile.absolutePath,
+            "STUB",
+            "<ARGUMENTS>"
+        )
+    }
+)
 
 ///////////////////////////////// V8 /////////////////////////////////////////////////////////
-jsEngineInputs.mapTo(customEngines) { input ->
-    val engineArguments = when (input.isJs) {
-        true -> input.file.map { listOf(jsStubsFile, it.absolutePath, "--", "<ARGUMENTS>") }
-        else -> input.file.map { listOf("--module", it.absolutePath, "--", "<ARGUMENTS>") }
-    }
-    CustomEngine(
-        name = input.targetModeAndEngine("D8"),
-        enginePath = layout.file(the(D8EnvSpec::class).executable.map { File(it) }),
-        engineArguments = engineArguments,
-    )
-}
+
+addJsRuntimeCustomEngine(
+    "D8",
+    layout.file(the(D8EnvSpec::class).executable.map { File(it) }),
+    { listOf(jsStubsFile, it.asFile.absolutePath, "--", "<ARGUMENTS>") },
+    { listOf("--module", it.asFile.absolutePath, "--", "<ARGUMENTS>") },
+)
 
 val SINGLE_ITERATION = 1
 val BENCHMARK_ITERATIONS = 5
@@ -375,97 +423,100 @@ val NANOS = "nanos"
 
 benchmark {
     configurations {
-        customEngines.forEach { engine ->
-            with(create("fastMacro_${engine.name}")) {
-                iterations = BENCHMARK_ITERATIONS
-                warmups = WARMUP_ITERATIONS
-                iterationTime = ITERATION_TIME
-                iterationTimeUnit = MILLIS
-                outputTimeUnit = MILLIS
-                reportFormat = "json"
-                mode = "avgt"
-                advanced("jsUseBridge", true)
-                includes.add("macroBenchmarks.MacroBenchmarksFast")
-                advanced("wasmFork", "perBenchmark")
-                customEngine = engine
-            }
-            with(create("slowMacro_${engine.name}")) {
-                iterations = SINGLE_ITERATION
-                warmups = WARMUP_ITERATIONS
-                iterationTime = SINGLE_SHOT_TIME
-                iterationTimeUnit = NANOS
-                outputTimeUnit = MILLIS
-                reportFormat = "json"
-                mode = "avgt"
-                advanced("jsUseBridge", true)
-                includes.add("macroBenchmarks.MacroBenchmarksSlow")
-                includes.add("macroBenchmarks.coroutinesSlowBenchmarks")
-                advanced("wasmFork", "perBenchmark")
-                customEngine = engine
-            }
-            /*
-             * Per engine, split `microBenchmarks` into three non-overlapping sets:
-             *   - volatileMicro: this VM's list in `VolatileMicroBenchmarksByVm`
-             *   - slowMicro: `SlowMicroBenchmarks` minus whatever volatileMicro already claimed
-             *   - fastMicro: everything else
-             *
-             * If the VM has no entry, volatileMicro still exists as a no-op (TeamCity always invokes it).
-             *
-             * Deriving `slowOnly` must account for `BenchmarkNamePattern`'s substring matching,
-             * or a benchmark could run under both `slowMicro` and `volatileMicro` —
-             * the publisher expects each benchmark reported exactly once.
-             */
-            val engineVm = engine.name.substringAfterLast("_")
-            val volatileMicroBenchmarks = VolatileMicroBenchmarksByVm[engineVm]
-            val slowOnlyMicroBenchmarks = SlowMicroBenchmarks.filterNot { slowName ->
-                (volatileMicroBenchmarks ?: emptyList()).any { volatilePattern -> volatilePattern in slowName }
-            }
-            with(create("fastMicro_${engine.name}")) {
-                iterations = BENCHMARK_ITERATIONS
-                warmups = WARMUP_ITERATIONS
-                iterationTime = MICRO_ITERATION_TIME
-                iterationTimeUnit = MILLIS
-                outputTimeUnit = MILLIS
-                reportFormat = "json"
-                mode = "avgt"
-                advanced("jsUseBridge", true)
-                includes.add("microBenchmarks")
-                excludes.addAll(slowOnlyMicroBenchmarks)
-                excludes.addAll(volatileMicroBenchmarks ?: emptyList())
-                advanced("wasmFork", "perBenchmark")
-                customEngine = engine
-            }
-            with(create("slowMicro_${engine.name}")) {
-                iterations = BENCHMARK_ITERATIONS
-                warmups = WARMUP_ITERATIONS
-                iterationTime = MICRO_ITERATION_TIME
-                iterationTimeUnit = MILLIS
-                outputTimeUnit = MILLIS
-                reportFormat = "json"
-                mode = "avgt"
-                advanced("jsUseBridge", true)
-                includes.addAll(slowOnlyMicroBenchmarks)
-                advanced("wasmFork", "perBenchmark")
-                customEngine = engine
-            }
-            with(create("volatileMicro_${engine.name}")) {
-                iterations = BENCHMARK_ITERATIONS
-                warmups = VOLATILE_WARMUP_ITERATIONS
-                iterationTime = MICRO_ITERATION_TIME
-                iterationTimeUnit = MILLIS
-                outputTimeUnit = MILLIS
-                reportFormat = "json"
-                mode = "avgt"
-                advanced("jsUseBridge", true)
-                if (volatileMicroBenchmarks != null) {
-                    includes.addAll(volatileMicroBenchmarks)
-                } else {
-                    excludes.add(".*")
+        customEngines.all(
+            Action<CustomEngine> {
+                val engine = this
+                with(create("fastMacro_${engine.name}")) {
+                    iterations = BENCHMARK_ITERATIONS
+                    warmups = WARMUP_ITERATIONS
+                    iterationTime = ITERATION_TIME
+                    iterationTimeUnit = MILLIS
+                    outputTimeUnit = MILLIS
+                    reportFormat = "json"
+                    mode = "avgt"
+                    advanced("jsUseBridge", true)
+                    includes.add("macroBenchmarks.MacroBenchmarksFast")
+                    advanced("wasmFork", "perBenchmark")
+                    customEngine = engine
                 }
-                advanced("wasmFork", "perBenchmark")
-                customEngine = engine
+                with(create("slowMacro_${engine.name}")) {
+                    iterations = SINGLE_ITERATION
+                    warmups = WARMUP_ITERATIONS
+                    iterationTime = SINGLE_SHOT_TIME
+                    iterationTimeUnit = NANOS
+                    outputTimeUnit = MILLIS
+                    reportFormat = "json"
+                    mode = "avgt"
+                    advanced("jsUseBridge", true)
+                    includes.add("macroBenchmarks.MacroBenchmarksSlow")
+                    includes.add("macroBenchmarks.coroutinesSlowBenchmarks")
+                    advanced("wasmFork", "perBenchmark")
+                    customEngine = engine
+                }
+                /*
+                 * Per engine, split `microBenchmarks` into three non-overlapping sets:
+                 *   - volatileMicro: this VM's list in `VolatileMicroBenchmarksByVm`
+                 *   - slowMicro: `SlowMicroBenchmarks` minus whatever volatileMicro already claimed
+                 *   - fastMicro: everything else
+                 *
+                 * If the VM has no entry, volatileMicro still exists as a no-op (TeamCity always invokes it).
+                 *
+                 * Deriving `slowOnly` must account for `BenchmarkNamePattern`'s substring matching,
+                 * or a benchmark could run under both `slowMicro` and `volatileMicro` —
+                 * the publisher expects each benchmark reported exactly once.
+                 */
+                val engineVm = engine.name.substringAfterLast("_")
+                val volatileMicroBenchmarks = VolatileMicroBenchmarksByVm[engineVm]
+                val slowOnlyMicroBenchmarks = SlowMicroBenchmarks.filterNot { slowName ->
+                    (volatileMicroBenchmarks ?: emptyList()).any { volatilePattern -> volatilePattern in slowName }
+                }
+                with(create("fastMicro_${engine.name}")) {
+                    iterations = BENCHMARK_ITERATIONS
+                    warmups = WARMUP_ITERATIONS
+                    iterationTime = MICRO_ITERATION_TIME
+                    iterationTimeUnit = MILLIS
+                    outputTimeUnit = MILLIS
+                    reportFormat = "json"
+                    mode = "avgt"
+                    advanced("jsUseBridge", true)
+                    includes.add("microBenchmarks")
+                    excludes.addAll(slowOnlyMicroBenchmarks)
+                    excludes.addAll(volatileMicroBenchmarks ?: emptyList())
+                    advanced("wasmFork", "perBenchmark")
+                    customEngine = engine
+                }
+                with(create("slowMicro_${engine.name}")) {
+                    iterations = BENCHMARK_ITERATIONS
+                    warmups = WARMUP_ITERATIONS
+                    iterationTime = MICRO_ITERATION_TIME
+                    iterationTimeUnit = MILLIS
+                    outputTimeUnit = MILLIS
+                    reportFormat = "json"
+                    mode = "avgt"
+                    advanced("jsUseBridge", true)
+                    includes.addAll(slowOnlyMicroBenchmarks)
+                    advanced("wasmFork", "perBenchmark")
+                    customEngine = engine
+                }
+                with(create("volatileMicro_${engine.name}")) {
+                    iterations = BENCHMARK_ITERATIONS
+                    warmups = VOLATILE_WARMUP_ITERATIONS
+                    iterationTime = MICRO_ITERATION_TIME
+                    iterationTimeUnit = MILLIS
+                    outputTimeUnit = MILLIS
+                    reportFormat = "json"
+                    mode = "avgt"
+                    advanced("jsUseBridge", true)
+                    if (volatileMicroBenchmarks != null) {
+                        includes.addAll(volatileMicroBenchmarks)
+                    } else {
+                        excludes.add(".*")
+                    }
+                    advanced("wasmFork", "perBenchmark")
+                    customEngine = engine
+                }
             }
-        }
+        )
     }
     targets {
         register("js") {
@@ -479,29 +530,35 @@ benchmark {
 
 val customEngineProvisioningTasks = mapOf(
     "JsShell" to unzipJsShell,
-    "WasmEdge" to unzipWasmEdge,
     "Jsc" to createJscRunner,
     "Wasmtime" to unzipWasmtime,
 )
 
-tasks.withType<NodeJsExec> {
+// NodeJsExec launches custom engines; WasmtimeExec is the built-in wasmWasi runner, which ignores
+// the custom engine but still resolves its path and arguments when writing the config file.
+tasks.matching { it is NodeJsExec || it is WasmtimeExec }.configureEach {
     assert(name.endsWith("Benchmark"))
     customEngineProvisioningTasks.forEach { (marker, provisioningTask) ->
         if (name.contains(marker)) dependsOn(provisioningTask)
     }
+
+    // The plugin reads the custom engine's arguments only in doFirst, so the tasks producing
+    // the benchmarked binary (e.g. wasmWasi componentize) are not picked up automatically.
+    val taskName = name
+    project.the<BenchmarksExtension>().configurations
+        .firstOrNull { taskName.endsWith("${it.name.replaceFirstChar(Char::uppercase)}Benchmark") }
+        ?.customEngine
+        ?.engineArguments
+        ?.let { inputs.property("customEngineArguments", it) }
 }
 
-// Needs the benchmark binaries to exist, so configure in afterEvaluate.
+// KGP gives non-main compilations the REACTOR adapter, which has no `wasi:cli/run` export,
+// but benchmark binaries are executed as commands.
+// In afterEvaluate so that it runs after KGP has set the default request on the task.
 afterEvaluate {
-    listOf(
-        "compileWasmJsBenchmarkDevelopmentExecutableKotlinWasmJs",
-        "compileWasmWasiBenchmarkDevelopmentExecutableKotlinWasmWasi",
-        "compileWasmWasiBenchmarkProductionExecutableKotlinWasmWasiOptimize",
-        "compileJsBenchmarkDevelopmentExecutableKotlinJs",
-        "compileJsBenchmarkProductionExecutableKotlinJs",
-    ).forEach { dependencyTask ->
-        tasks.named("compileWasmJsBenchmarkProductionExecutableKotlinWasmJsOptimize").configure {
-            dependsOn(tasks.named(dependencyTask))
+    tasks.withType<WasmComponentizeTask>().configureEach {
+        if (name.contains("Benchmark")) {
+            wasiAdapterRequest.get().flavor.set(WasiAdapterFlavor.COMMAND)
         }
     }
 }
@@ -510,5 +567,5 @@ tasks.withType<KotlinJsCompile> {
     compilerOptions.freeCompilerArgs.add("-Xskip-prerelease-check")
 }
 
-rootProject.the<YarnRootExtension>().yarnLockMismatchReport =
+rootProject.the<YarnRootExtension>().yarnLockMismatchReportProperty =
     YarnLockMismatchReport.NONE

@@ -25,7 +25,7 @@ The benchmarks can be run with the following parameters:
 - Name: `FastMacro`, `FastMicro`, `SlowMacro`, `SlowMicro`, `VolatileMicro`
 - Binaries: `Js`, `Wasm`
 - Build: `Prod`, `Dev`
-- Engine: `D8`, `Jsc`, `JsShell`, `Wasmtime`, `WasmEdge` 
+- Engine: `D8`, `Jsc`, `JsShell`, `Wasmtime`
 
 To run the benchmarks you need to specify those parameters in the following command and run it:
 
