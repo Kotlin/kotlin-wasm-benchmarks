@@ -6,8 +6,7 @@ jsShell = "150.0.2"
 binaryen="129"
 nodejs="26.2.0"
 v8="15.0.45"
-wasmedge="0.17.0"
-wasmtime="46.0.1"
+wasmtime="51.0.1"
 coroutines = "1.10.2"
 
 [libraries]

@@ -1,10 +1,9 @@
-@file:OptIn(KotlinxBenchmarkPluginInternalApi::class, ExperimentalWasmDsl::class, KotlinxBenchmarkPluginExperimentalApi::class)
+@file:OptIn(ExperimentalWasmDsl::class, KotlinxBenchmarkPluginExperimentalApi::class)
 
 import kotlinx.benchmark.gradle.BenchmarksPlugin
 import kotlinx.benchmark.gradle.CustomEngine
 import kotlinx.benchmark.gradle.KotlinxBenchmarkPluginExperimentalApi
 import kotlinx.benchmark.gradle.benchmark
-import kotlinx.benchmark.gradle.internal.KotlinxBenchmarkPluginInternalApi
 import org.gradle.kotlin.dsl.withType
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
 import org.jetbrains.kotlin.gradle.dsl.KotlinJsCompile
@@ -44,7 +43,6 @@ repositories {
 }
 
 kotlin {
-    @OptIn(ExperimentalWasmDsl::class)
     wasmJs {
         nodejs()
         compilerOptions {
@@ -59,7 +57,7 @@ kotlin {
             kotlin.srcDir(rootProject.file("src/commonMain/kotlin/coroutines"))
             dependencies {
                 implementation(kotlin("stdlib-common"))
-                implementation(files(rootProject.file("kotlinx-benchmarks/kotlinx-benchmark-runtime-0.6.0.jar")))
+                implementation(files(rootProject.file("kotlinx-benchmarks/kotlinx-benchmark-runtime-0.7.0.jar")))
                 implementation(libs.kotlinx.coroutines.core)
             }
         }
@@ -67,7 +65,7 @@ kotlin {
             // Reuse the root project's custom-engine (d8) support.
             kotlin.srcDir(rootProject.file("src/wasmJsMain/kotlin/customEngines"))
             dependencies {
-                implementation(files(rootProject.file("kotlinx-benchmarks/kotlinx-benchmark-runtime-wasm-js-0.6.0.klib")))
+                implementation(files(rootProject.file("kotlinx-benchmarks/kotlinx-benchmark-runtime-wasm-js-0.7.0.klib")))
             }
         }
     }
@@ -76,7 +74,7 @@ kotlin {
 fun getBenchmarkOutputBinary(mode: KotlinJsBinaryMode): JsIrBinary {
     val compilations = kotlin.targets.getByName("wasmJs").compilations
     val benchmarkCompilation = compilations.single {
-        it.compilationName.endsWith(BenchmarksPlugin.BENCHMARK_COMPILATION_SUFFIX)
+        it.compilationName.endsWith("Benchmark")
     } as KotlinJsIrCompilation
     return benchmarkCompilation.binaries.single { it.mode == mode }
 }
